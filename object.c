@@ -94,11 +94,67 @@ int object_exists(const ObjectID *id) {
 //
 // Returns 0 on success, -1 on error.
 int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out) {
-    // TODO: Implement
-    (void)type; (void)data; (void)len; (void)id_out;
-    return -1;
-}
+    unsigned char hash[32];
 
+    // Convert type to string
+    const char *type_str;
+    if (type == OBJ_BLOB) type_str = "blob";
+    else if (type == OBJ_TREE) type_str = "tree";
+    else if (type == OBJ_COMMIT) type_str = "commit";
+    else return -1;
+
+    // Create header
+    char header[64];
+    int header_len = snprintf(header, sizeof(header), "%s %zu", type_str, len);
+
+    size_t total_len = header_len + 1 + len;
+    unsigned char *full = malloc(total_len);
+    if (!full) return -1;
+
+    memcpy(full, header, header_len);
+    full[header_len] = '\0';
+    memcpy(full + header_len + 1, data, len);
+
+    // Compute SHA256
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    EVP_DigestInit_ex(ctx, EVP_sha256(), NULL);
+    EVP_DigestUpdate(ctx, full, total_len);
+    EVP_DigestFinal_ex(ctx, hash, NULL);
+    EVP_MD_CTX_free(ctx);
+
+    // Store hash into ObjectID
+    memcpy(id_out->hash, hash, 32);
+
+    // Convert hash to hex
+    char hash_hex[65];
+    for (int i = 0; i < 32; i++) {
+        sprintf(hash_hex + i * 2, "%02x", hash[i]);
+    }
+    hash_hex[64] = '\0';
+
+    // Create directory
+    char dir[256];
+    snprintf(dir, sizeof(dir), ".pes/objects/%.2s", hash_hex);
+    mkdir(".pes/objects", 0700);
+    mkdir(dir, 0700);
+
+    // File path
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", dir, hash_hex + 2);
+
+    // Write file
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        free(full);
+        return -1;
+    }
+
+    fwrite(full, 1, total_len, f);
+    fclose(f);
+
+    free(full);
+    return 0;
+}
 // Read an object from the store.
 //
 // Steps:
@@ -122,7 +178,82 @@ int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out
 // The caller is responsible for calling free(*data_out).
 // Returns 0 on success, -1 on error (file not found, corrupt, etc.).
 int object_read(const ObjectID *id, ObjectType *type_out, void **data_out, size_t *len_out) {
-    // TODO: Implement
-    (void)id; (void)type_out; (void)data_out; (void)len_out;
-    return -1;
+    char hash_hex[65];
+
+    // Convert binary hash to hex
+    for (int i = 0; i < 32; i++) {
+        sprintf(hash_hex + i * 2, "%02x", id->hash[i]);
+    }
+    hash_hex[64] = '\0';
+
+    // Build file path
+    char path[512];
+    snprintf(path, sizeof(path), ".pes/objects/%.2s/%s", hash_hex, hash_hex + 2);
+
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+
+    // Read full file
+    fseek(f, 0, SEEK_END);
+    size_t size = ftell(f);
+    rewind(f);
+
+    unsigned char *buffer = malloc(size);
+    if (!buffer) {
+        fclose(f);
+        return -1;
+    }
+
+    if (fread(buffer, 1, size, f) != size) {
+        free(buffer);
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+
+    // 🔥 Integrity check (IMPORTANT)
+    unsigned char computed_hash[32];
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    EVP_DigestInit_ex(ctx, EVP_sha256(), NULL);
+    EVP_DigestUpdate(ctx, buffer, size);
+    EVP_DigestFinal_ex(ctx, computed_hash, NULL);
+    EVP_MD_CTX_free(ctx);
+
+    if (memcmp(computed_hash, id->hash, 32) != 0) {
+        free(buffer);
+        return -1;  // corrupted object
+    }
+
+    // Parse header
+    char *space = strchr((char *)buffer, ' ');
+    char *null = strchr((char *)buffer, '\0');
+
+    if (!space || !null) {
+        free(buffer);
+        return -1;
+    }
+
+    *space = '\0';
+
+    // Determine type
+    if (strcmp((char *)buffer, "blob") == 0) *type_out = OBJ_BLOB;
+    else if (strcmp((char *)buffer, "tree") == 0) *type_out = OBJ_TREE;
+    else if (strcmp((char *)buffer, "commit") == 0) *type_out = OBJ_COMMIT;
+    else {
+        free(buffer);
+        return -1;
+    }
+
+    *len_out = atoi(space + 1);
+
+    *data_out = malloc(*len_out);
+    if (!(*data_out)) {
+        free(buffer);
+        return -1;
+    }
+
+    memcpy(*data_out, null + 1, *len_out);
+
+    free(buffer);
+    return 0;
 }
